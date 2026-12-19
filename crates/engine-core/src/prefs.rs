@@ -58,6 +58,10 @@ choice!(TypeUnit { Pixels = "pixels", Points = "points", Millimeters = "mm" } de
 choice!(PointSize { PostScript = "postScript", Traditional = "traditional" } default PostScript);
 choice!(Interpolation { BicubicAutomatic = "bicubicAutomatic", Nearest = "nearestNeighbor", Bilinear = "bilinear", Bicubic = "bicubic", BicubicSmoother = "bicubicSmoother", BicubicSharper = "bicubicSharper", PreserveDetails = "preserveDetails" } default BicubicAutomatic);
 choice!(ColorPicker { Adobe = "adobe", System = "system" } default Adobe);
+choice!(
+    /// What Ctrl/Cmd + a notched mouse wheel does over the document canvas.
+    WheelAction { Default = "photoshop", Zoom = "zoomContinuous" } default Default
+);
 choice!(AppearanceMode { Auto = "auto", Dark = "dark", Light = "light" } default Dark);
 choice!(
     /// The interface density the Craft suite shares (Preferences › Interface › Size).
@@ -379,6 +383,8 @@ pub struct General {
     pub skip_transform_when_placing: bool,
     /// Scroll wheel zooms instead of panning.
     pub zoom_with_scroll_wheel: bool,
+    /// Use Ctrl/Cmd + a wheel notch to zoom even when the unmodified wheel scrolls.
+    pub wheel_action_ctrl: WheelAction,
     /// Wheel zoom eases over the frames of a notch; off, a notch is one instant ×1.1 step.
     pub animated_zoom: bool,
     pub zoom_resizes_windows: bool,
@@ -399,6 +405,7 @@ impl Default for General {
             always_create_smart_objects_when_placing: true,
             skip_transform_when_placing: false,
             zoom_with_scroll_wheel: false,
+            wheel_action_ctrl: WheelAction::Default,
             animated_zoom: true,
             zoom_resizes_windows: false,
             use_legacy_free_transform: false,

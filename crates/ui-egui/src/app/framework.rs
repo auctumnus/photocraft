@@ -111,6 +111,7 @@ pub(crate) fn install(
             #[cfg(all(test, target_os = "linux"))]
             watcher_test::record(watching);
             pen.keep_on(ctx);
+            ctx.add_plugin(crate::canvas::ctrl_wheel_zoom::CtrlWheelZoom::default());
             #[cfg(test)]
             crate::testing::announce_modifiers(ctx);
         }

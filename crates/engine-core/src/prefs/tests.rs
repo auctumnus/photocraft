@@ -25,6 +25,21 @@ fn session() -> Session {
 }
 
 #[test]
+fn ctrl_wheel_zoom_is_opt_in_and_round_trips() {
+    let path = "general.wheelActionCtrl";
+    let mut session = crate::session();
+    session.load_prefs_json(r#"{"general": {"zoomWithScrollWheel": true}}"#).unwrap();
+    assert_eq!(session.execute("prefs.get", json!({"path": path})).unwrap(), json!("photoshop"));
+    assert!(session.prefs().general.zoom_with_scroll_wheel, "the existing wheel setting survives");
+
+    session.execute("prefs.set", json!({"path": path, "value": "zoomContinuous"})).unwrap();
+    assert!(session.execute("prefs.set", json!({"path": path, "value": "scrollVertical"})).is_err());
+    let mut restored = crate::session();
+    restored.load_prefs_json(&session.prefs_to_json()).unwrap();
+    assert_eq!(restored.execute("prefs.get", json!({"path": path})).unwrap(), json!("zoomContinuous"));
+}
+
+#[test]
 fn raw_sidecar_preference_writes_treat_scalar_and_object_updates_alike() {
     for (ignore, legacy) in [
         (json!({"path": "rawDefaults.ignoreXmpSidecars", "value": true}), json!({"path": "rawDefaults.writeXmpSidecars", "value": true})),

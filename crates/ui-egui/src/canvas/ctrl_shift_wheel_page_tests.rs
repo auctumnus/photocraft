@@ -1,4 +1,4 @@
-//! The document canvas opts into the measured Ctrl+Shift wheel page gesture (#16778).
+//! Modified mouse-wheel navigation on the document canvas (#16778, #5363).
 
 use craft::host::target::Os;
 use egui::{Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, Vec2, vec2};
@@ -103,5 +103,39 @@ fn unmeasured_ctrl_shift_wheels_never_page() {
         let page = f64::from(before.rect.width() - 16.0);
         assert!(moved < page / 2.0, "{os:?}, {source:?}, {delta:?}: paged sideways by {moved}");
         assert_eq!(h.state().session.active().expect("active document").history.past_len(), 0);
+    }
+}
+
+#[test]
+fn ctrl_wheel_zoom_preference_changes_sideways_pan_to_pointer_zoom() {
+    for os in [Os::Windows, Os::Mac] {
+        let mut h = harness(os, 1.0, false);
+        let before = active_view(h.state()).expect("shown canvas");
+        let pointer = before.rect.center() + vec2(70.0, 25.0);
+        h.hover_at(pointer);
+        h.run_steps(1);
+        wheel(&mut h, vec2(0.0, 1.0), MouseWheelUnit::Line, MouseWheelSource::Unknown, ctrl(os, false));
+        let panned = active_view(h.state()).expect("shown canvas");
+        assert_eq!(panned.zoom, before.zoom, "{os:?}: default still pans");
+        assert!(panned.center.x < before.center.x);
+        assert_eq!(panned.center.y, before.center.y);
+
+        let app = h.state_mut();
+        app.run("prefs.set", json!({"path": "general.wheelActionCtrl", "value": "zoomContinuous"})).unwrap();
+        app.session.edit_prefs(|p| p.enhanced_controls.zoom_with_trackpad_pinch = false);
+        h.run_steps(2);
+        let anchor = panned.to_doc(pointer);
+        wheel(&mut h, vec2(0.0, 1.0), MouseWheelUnit::Line, MouseWheelSource::Unknown, ctrl(os, false));
+        let zoomed = active_view(h.state()).expect("shown canvas");
+        let held = zoomed.to_doc(pointer);
+        assert!((zoomed.zoom / panned.zoom - 1.1).abs() < 1e-6, "{os:?}: one notch zooms ×1.1: {}", zoomed.zoom);
+        assert!((held.x - anchor.x).abs() < 0.01 && (held.y - anchor.y).abs() < 0.01, "{os:?}: anchored to the pointer without subsequent pan");
+        assert_eq!(h.state().session.active().expect("active document").history.past_len(), 0);
+
+        h.hover_at(egui::pos2(0.0, 0.0));
+        h.run_steps(1);
+        wheel(&mut h, vec2(0.0, -1.0), MouseWheelUnit::Line, MouseWheelSource::Unknown, ctrl(os, false));
+        let outside = active_view(h.state()).expect("shown canvas");
+        assert_eq!(outside.zoom, zoomed.zoom, "{os:?}: the wheel outside the canvas doesn't zoom");
     }
 }

@@ -500,6 +500,9 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut View, 
     let mut overlay_context = None;
     let shown = canvas.show_at(ui, rect, |ui, body| {
         let Some(space) = canvas_space(&body.env) else { return };
+        if !measuring {
+            super::ctrl_wheel_zoom::CtrlWheelZoom::shown(app, ui, space.view.rect);
+        }
         if !measuring && app.session.active_index() == Some(idx) {
             let hovered = ui
                 .input(|i| i.pointer.hover_pos())
