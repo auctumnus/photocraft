@@ -226,6 +226,27 @@ pub(crate) fn view_follows_pointer(app: &PhotocraftApp, idx: usize) -> bool {
     crate::crop_ui::moves_view(app) && app.session.active_index() == Some(idx)
 }
 
+/// Select the shared document-wheel scheme only for a pass of Shift-only scrolling. Do not
+/// reinterpret a mixed pass, a pinch, or the Ctrl+Shift page/zoom chord.
+fn shift_wheel_pan(ctx: &egui::Context) -> bool {
+    ctx.input(|input| {
+        let mut shifted_scroll = false;
+        for event in &input.raw.events {
+            match event {
+                egui::Event::MouseWheel { delta, .. } if *delta == egui::Vec2::ZERO => {}
+                egui::Event::MouseWheel { delta, modifiers, .. }
+                    if delta.is_finite() && modifiers.shift && !modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd && !modifiers.alt =>
+                {
+                    shifted_scroll = true;
+                }
+                egui::Event::MouseWheel { .. } | egui::Event::Zoom(_) | egui::Event::Rotate(_) | egui::Event::Touch { .. } => return false,
+                _ => {}
+            }
+        }
+        shifted_scroll
+    })
+}
+
 /// The user's navigation preferences and Hand tool option.
 pub(crate) fn navigation(app: &PhotocraftApp) -> NavigationOptions {
     let p = app.session.prefs();
@@ -437,7 +458,11 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut View, 
         }
     }
     let label = super::tabs::tab_title_at(app, idx, view.zoom * 100.0);
-    let navigation = navigation(app);
+    let mut navigation = navigation(app);
+    if !measuring && shift_wheel_pan(ctx) {
+        // Leave routing to Canvas: panels, scrollbars, and the Navigator keep their own wheel behavior.
+        navigation.wheel = WheelScheme::Document;
+    }
     let follows_pointer = view_follows_pointer(app, idx);
     // The document grid uses device pixels, just like 100% zoom. Checker paints in this viewport's points.
     let checker = checkerboard(app).map(|mut checker| {

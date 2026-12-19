@@ -63,6 +63,25 @@ fn ctrl_shift_mouse_wheel_pages_the_document_sideways() {
 }
 
 #[test]
+fn shift_wheel_pans_sideways_with_or_without_scroll_zoom() {
+    for zoom_with_wheel in [false, true] {
+        let mut h = harness(Os::Linux, 1.0, zoom_with_wheel);
+        let before = active_view(h.state()).expect("shown canvas");
+        h.hover_at(before.rect.center());
+        h.run_steps(1);
+        wheel(&mut h, vec2(0.0, 1.0), MouseWheelUnit::Line, MouseWheelSource::Wheel, Modifiers::SHIFT);
+        let left = active_view(h.state()).expect("shown canvas");
+        assert!(left.center.x < before.center.x);
+        assert!(before.center.x - left.center.x < f64::from(before.rect.width()) / 2.0, "one notch is a short pan, not a page");
+        assert_eq!((left.center.y, left.zoom), (before.center.y, before.zoom));
+        wheel(&mut h, vec2(0.0, -1.0), MouseWheelUnit::Line, MouseWheelSource::Wheel, Modifiers::SHIFT);
+        let right = active_view(h.state()).expect("shown canvas");
+        assert!(right.center.x > left.center.x);
+        assert_eq!((right.center.y, right.zoom), (before.center.y, before.zoom));
+    }
+}
+
+#[test]
 fn enabling_wheel_zoom_keeps_ctrl_zoom_and_ctrl_shift_ladder_steps() {
     for os in [Os::Windows, Os::Linux] {
         for (shift, expected) in [(false, 1.1), (true, 2.0)] {
