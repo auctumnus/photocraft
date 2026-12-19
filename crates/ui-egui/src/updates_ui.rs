@@ -40,9 +40,15 @@ impl Default for Runtime {
     fn default() -> Self {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            updater: stable_updater(crate::os_window::selected_identity(), || {
-                craft::update::updater::Updater::new(&crate::UPDATE_APP, photocraft_engine::build_info::VERSION)
-            }),
+            updater: if std::env::var_os("PHOTOCRAFT_DISABLE_UPSTREAM_UPDATES").is_some_and(|value| value == "1") {
+                // A locally packaged fork is updated by reinstalling its bundle, not by the
+                // upstream updater. Don't change the user's saved startup-check preference.
+                None
+            } else {
+                stable_updater(crate::os_window::selected_identity(), || {
+                    craft::update::updater::Updater::new(&crate::UPDATE_APP, photocraft_engine::build_info::VERSION)
+                })
+            },
             #[cfg(not(target_arch = "wasm32"))]
             result_dialog: None,
             #[cfg(not(target_arch = "wasm32"))]
