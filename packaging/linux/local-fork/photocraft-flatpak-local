@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# Local PhotoCraft fork packaging. Never deploys over the normal user installation.
+set -euo pipefail
+umask 077
+id=ai.storyteller.photocraft
+sdk=org.freedesktop.Sdk//26.08
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+usage() {
+  cat >&2 <<'USAGE'
+Usage: photocraft-flatpak-local ACTION WORK [ARGS]
+  inputs  WORK SOURCE_REPO                   fetch checkout-pinned fonts and translations
+  cargo   WORK SOURCE_REPO [CARGO_ARGS...]   run host-pinned Cargo inside official SDK 26.08
+  snapshot WORK                             read installed ref into exact rollback.flatpak
+  qa WORK OPERATION [ARGS...]               use WORK/qa as the isolated Flatpak installation and home
+  bundle WORK SOURCE_REPO BIN_DIR           export fork.flatpak without deploying it
+
+WORK must already be an absolute private directory (e.g. mktemp -d). Keep it outside SOURCE_REPO.
+See LOCAL-FLATPAK.md for exact cutover, data backup, and rollback steps.
+USAGE
+}
+(( $# >= 2 )) || { usage; exit 2; }
+action=$1; work=$2; shift 2
+[[ $work = /* && -d $work && -O $work && $(stat -c %a "$work") = 700 ]] || fail 'WORK must be an owned, existing absolute directory with mode 0700'
+work=$(realpath "$work")
+case $action in
+  inputs|cargo|bundle)
+    (( $# >= 1 )) || fail 'Missing SOURCE_REPO'
+    src=$(realpath "$1"); shift
+    [[ $work != "$src" && $work != "$src/"* ]] || fail 'Put WORK outside the source checkout'
+    [[ -f $src/Cargo.toml && -f $src/craft-i18n.rev ]] || fail 'Not a PhotoCraft source checkout'
+    font_pin=$(sed -n 's/^[[:space:]]*craft-fonts-ref: \([0-9a-f]\{40\}\)$/\1/p' "$src/.github/workflows/release.yml")
+    i18n_pin=$(<"$src/craft-i18n.rev")
+    [[ $font_pin =~ ^[a-f0-9]{40}$ && $i18n_pin =~ ^[a-f0-9]{40}$ ]] || fail 'Could not read pinned fonts or translations'
+    ;;
+esac
+qa() (
+  export FLATPAK_USER_DIR="$work/qa/flatpak" HOME="$work/qa/home"
+  export XDG_DATA_HOME="$work/qa/data" XDG_CONFIG_HOME="$work/qa/config"
+  export XDG_CACHE_HOME="$work/qa/cache" XDG_STATE_HOME="$work/qa/state"
+  export XDG_DATA_DIRS=/var/lib/flatpak/exports/share:/usr/local/share:/usr/share
+  mkdir -p "$FLATPAK_USER_DIR" "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
+  local op=$1; shift
+  case $op in info|remotes|override|run|install) ;; *) fail 'Unsupported QA operation' ;; esac
+  local arg
+  for arg in "$@"; do case $arg in --system|--installation|--installation=*|--socket=session-bus|-u?*) fail "Unsupported QA option: $arg";; esac; done
+  flatpak "$op" --user "$@"
+)
+case $action in
+  inputs)
+    for name in craft-fonts craft-i18n; do
+      case $name in craft-fonts) pin=$font_pin;; *) pin=$i18n_pin;; esac
+      dest="$work/build-inputs/$name"
+      mkdir -p "$dest"
+      if [[ ! -d $dest/.git ]]; then git -C "$dest" init -q; fi
+      git -C "$dest" fetch -q --depth=1 "https://github.com/storytold/$name" "$pin"
+      git -C "$dest" checkout -q --detach "$pin"
+    done
+    ;;
+  cargo|bundle)
+    sha=$(git -C "$src" rev-parse HEAD)
+    date=$(git -C "$src" show -s --format=%cs "$sha")
+    for pin_dir in "craft-fonts:$font_pin" "craft-i18n:$i18n_pin"; do
+      name=${pin_dir%:*}; pin=${pin_dir#*:}; dest="$work/build-inputs/$name"
+      [[ $(git -C "$dest" rev-parse HEAD) = "$pin" && -z $(git -C "$dest" status --porcelain) ]] || fail "Wrong or dirty pin for $name; run inputs"
+    done
+    ;;
+esac
+case $action in
+  inputs) ;;
+  cargo)
+    toolchain=$(sed -n 's/^channel = "\([0-9.]*\)"$/\1/p' "$src/rust-toolchain.toml")
+    [[ $toolchain =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Missing exact Rust release pin'
+    rust_bin=$(dirname "$(rustup which --toolchain "$toolchain" cargo)")
+    rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
+    cargo_home=${CARGO_HOME:-$HOME/.cargo}
+    mkdir -p "$work/cargo-target"
+    exec flatpak run --user --devel --share=network --no-documents-portal \
+      --filesystem="$src" --filesystem="$cargo_home" --filesystem="$rustup_home:ro" --filesystem="$work" \
+      --env=CARGO_HOME="$cargo_home" --env=CARGO_TARGET_DIR="$work/cargo-target" \
+      --env=CRAFT_FONTS_DIR="$work/build-inputs/craft-fonts" --env=CRAFT_FONTS_REQUIRED=1 \
+      --env=CRAFT_I18N_DIR="$work/build-inputs/craft-i18n" --env=CRAFT_I18N_REQUIRED=1 \
+      --env=PHOTOCRAFT_BUILD_SHA="$sha" --env=PHOTOCRAFT_BUILD_DATE="$date" \
+      --env=PATH="$rust_bin:/usr/bin" --cwd="$src" --command=cargo "$sdk" "$@"
+    ;;
+  snapshot)
+    [[ ! -e $work/rollback.flatpak && ! -e $work/rollback.commit ]] || fail 'WORK already has a rollback snapshot'
+    read -r apparch branch < <(flatpak info --user --show-ref "$id" | awk -F/ -v id="$id" '$1=="app" && $2==id {print $3, $4}')
+    commit=$(flatpak info --user --show-commit "$id//$branch")
+    deployment=$(flatpak info --user --show-location "$id//$branch")
+    user_repo=$(realpath "$deployment/../../../../../repo")
+    flatpak build-bundle --arch="$apparch" "$user_repo" "$work/rollback.flatpak" "$id" "$branch"
+    # Install the archive ONLY in the private QA installation and verify its exact commit.
+    qa install --bundle --no-deps --no-related --assumeyes --noninteractive "$work/rollback.flatpak"
+    [[ $(qa info --show-commit "$id//$branch") = "$commit" ]] || fail 'Rollback archive is not the deployed commit; do not use it'
+    [[ $(flatpak info --user --show-commit "$id//$branch") = "$commit" ]] || fail 'The live deployment changed while capturing rollback'
+    printf '%s\n' "$commit" >"$work/rollback.commit"
+    flatpak info --user --show-ref "$id//$branch" >"$work/rollback.ref"
+    flatpak info --user --show-origin "$id//$branch" >"$work/rollback.origin"
+    flatpak info --user --show-permissions "$id//$branch" >"$work/rollback.permissions"
+    (cd "$work"; sha256sum rollback.flatpak > rollback.flatpak.sha256)
+    ;;
+  qa) (( $# >= 1 )) || fail 'Missing QA operation'; qa "$@" ;;
+  bundle)
+    (( $# == 1 )) || fail 'bundle requires BIN_DIR'
+    binaries=$(realpath "$1")
+    [[ -x $binaries/photocraft && -x $binaries/photocraft-cli ]] || fail 'Expected both executable release binaries'
+    [[ -z $(git -C "$src" status --porcelain) ]] || fail 'Commit the source used to build both binaries before packaging'
+    [[ -s $work/rollback.commit && -s $work/rollback.ref && ! -e $work/fork.flatpak ]] || fail 'Need a verified rollback snapshot and no existing fork.flatpak'
+    IFS=/ read -r apptype appid apparch branch <"$work/rollback.ref"
+    [[ $apptype = app && $appid = "$id" && -n $apparch && -n $branch ]] || fail 'Unexpected rollback ref'
+    commit=$(<"$work/rollback.commit")
+    [[ $(qa info --show-commit "$id//$branch") = "$commit" ]] || fail 'Restore exact rollback bundle in QA before packaging'
+    base=$(qa info --show-location "$id//$branch")
+    for bin in photocraft photocraft-cli; do
+      found=$(flatpak run --no-documents-portal --command="$binaries/$bin" --filesystem="$binaries:ro" \
+        org.freedesktop.Platform//26.08 --version)
+      [[ $found == *"(${sha:0:9}, $date)"* ]] || fail "$bin does not report source ${sha:0:9} dated $date: $found"
+    done
+    stage_root=$(mktemp -d "$work/stage.XXXXXX")
+    stage="$stage_root/tree"
+    mkdir "$stage"
+    cp -a --reflink=auto "$base/files" "$base/metadata" "$stage/"
+    rm -f "$stage/files/.ref"
+    install -m755 "$binaries/photocraft" "$stage/files/bin/photocraft"
+    install -m755 "$binaries/photocraft-cli" "$stage/files/bin/photocraft-cli"
+    docs="$stage/files/share/doc/photocraft"
+    install -d "$docs"
+    for file in README.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md docs/mcp.md docs/control-protocol.md; do
+      install -m644 "$src/$file" "$docs/${file##*/}"
+    done
+    # Refresh font notices for the release-pinned fonts actually embedded by the SDK build.
+    rm -f "$docs"/OFL-*.txt
+    for lic in "$work/build-inputs/craft-fonts"/fonts/*/OFL.txt; do
+      [[ -f $lic ]] || continue
+      fam=${lic%/*}; fam=${fam##*/}; install -m644 "$lic" "$docs/OFL-$fam.txt"
+    done
+    if [[ -f $stage/files/manifest.json ]]; then
+      mv "$stage/files/manifest.json" "$docs/rollback-base-manifest.json"
+    fi
+    source_version=$(awk '/^\[/{p=($0=="[workspace.package]");next} p&&$1=="version"{gsub(/"/,"",$3);print $3;exit}' "$src/Cargo.toml")
+    build_sdk=$(flatpak info --user --show-commit "$sdk")
+    {
+      printf 'Packaging: local PhotoCraft fork, not an upstream release\nBase OSTree commit: %s\nSource commit: %s\nSource version: %s\nSDK commit: %s\nFont commit: %s\ni18n commit: %s\n' "$commit" "$sha" "$source_version" "$build_sdk" "$font_pin" "$i18n_pin"
+      (cd "$binaries"; sha256sum photocraft photocraft-cli)
+    } >"$docs/local-build.txt"
+    chmod 644 "$docs/local-build.txt"
+    # Keep the snapshot's desktop entries, standard dialogs, icons, permission and CUPS payload.
+    # Only replace the release marker in both exported AppStream files.
+    python3 - "$stage" "$id" "$source_version" "$date" <<'PY'
+from datetime import date, datetime, time, timezone
+import gzip
+import re
+import sys
+from pathlib import Path
+stage, app_id, version, day = sys.argv[1:]
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+    raise SystemExit("unexpected workspace version")
+root = Path(stage) / "files/share"
+meta = root / "metainfo" / f"{app_id}.metainfo.xml"
+compose = root / "app-info/xmls" / f"{app_id}.xml.gz"
+epoch = int(datetime.combine(date.fromisoformat(day), time(), timezone.utc).timestamp())
+def release(text, attr, value):
+    pattern = rf'(<release\s+(?:type="stable"\s+)?version=")[^"\n]+("\s+{attr}=")[^"\n]+(")'
+    updated, n = re.subn(pattern, lambda m: f"{m[1]}{version}{m[2]}{value}{m[3]}", text, count=1)
+    if n != 1:
+        raise SystemExit(f"expected an upstream AppStream release with {attr}")
+    return updated
+meta.write_text(release(meta.read_text(), "date", day), encoding="utf-8")
+compose.write_bytes(gzip.compress(release(gzip.decompress(compose.read_bytes()).decode(), "timestamp", epoch).encode(), mtime=0))
+PY
+    flatpak build-finish "$stage"
+    # build-finish regenerated exports and reserialized context; keep exact permission metadata.
+    cp --remove-destination "$base/metadata" "$stage/metadata"
+    if grep -Fxq "[Environment]" "$stage/metadata"; then
+      fail 'The base already has Flatpak environment metadata; review before extending it'
+    fi
+    printf '\n[Environment]\nPHOTOCRAFT_DISABLE_UPSTREAM_UPDATES=1\n' >>"$stage/metadata"
+    flatpak build-export --arch="$apparch" --timestamp="$(git -C "$src" show -s --format=%cI "$sha")" \
+      --subject="Local PhotoCraft fork ${sha:0:12}" --update-appstream "$stage_root/repo" "$stage" "$branch"
+    flatpak build-bundle --arch="$apparch" "$stage_root/repo" "$work/fork.flatpak" "$id" "$branch"
+    (cd "$work"; sha256sum fork.flatpak > fork.flatpak.sha256)
+    ;;
+  *) usage; exit 2 ;;
+esac
