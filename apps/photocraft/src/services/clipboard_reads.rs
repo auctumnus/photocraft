@@ -28,13 +28,17 @@ pub(super) enum Request {
     Files,
     Image,
     Text,
+    OffersImage,
 }
+
+pub(super) type ImageResult = Result<Option<(u32, u32, Vec<u8>)>, String>;
 
 /// What a [`Request`] read: `None` when the clipboard holds nothing in that format.
 pub(super) enum Answer {
     Files(Result<Option<Vec<PathBuf>>, String>),
-    Image(Result<Option<(u32, u32, Vec<u8>)>, String>),
+    Image(ImageResult),
     Text(Result<Option<String>, String>),
+    OffersImage(Result<bool, String>),
 }
 
 /// What a read says when it gets the answer to another request.
@@ -47,6 +51,7 @@ impl Answer {
             Request::Files => Self::Files(Err(why)),
             Request::Image => Self::Image(Err(why)),
             Request::Text => Self::Text(Err(why)),
+            Request::OffersImage => Self::OffersImage(Err(why)),
         }
     }
 
@@ -57,9 +62,16 @@ impl Answer {
         }
     }
 
-    pub(super) fn image(self) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    pub(super) fn image(self) -> ImageResult {
         match self {
             Self::Image(image) => image,
+            _ => Err(MIXED.into()),
+        }
+    }
+
+    pub(super) fn offers_image(self) -> Result<bool, String> {
+        match self {
+            Self::OffersImage(offered) => offered,
             _ => Err(MIXED.into()),
         }
     }
@@ -77,7 +89,7 @@ impl Answer {
 pub(super) fn wait_for(request: Request) -> Duration {
     match request {
         Request::Image => IMAGE_WAIT,
-        Request::Files | Request::Text => LOAD_WAIT,
+        Request::Files | Request::Text | Request::OffersImage => LOAD_WAIT,
     }
 }
 

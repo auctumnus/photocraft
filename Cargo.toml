@@ -50,6 +50,9 @@ photocraft-testkit = { path = "crates/testkit" }
 # At the workspace's one craft-libs rev.
 craft-tablet = { git = "https://github.com/storytold/craft-libs", rev = "af81ae11a00df835a43ee38d31f0fbe0f3c1f2cb", features = ["egui", "wayland", "wintab"] }
 photocraft-ipp = { path = "crates/ipp" }
+# Regular clipboard over the window's own Wayland connection (#5031).
+craft-wayland = { git = "https://github.com/storytold/craft-libs", rev = "af81ae11a00df835a43ee38d31f0fbe0f3c1f2cb" }
+craft-png = { git = "https://github.com/storytold/craft-libs", rev = "af81ae11a00df835a43ee38d31f0fbe0f3c1f2cb" }
 
 # external
 # ICC colour management: the shared crate (replaces crates/cms; craft-libs#779).

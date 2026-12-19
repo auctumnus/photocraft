@@ -18,6 +18,8 @@ mod clipboard_reads;
 #[cfg(test)]
 mod recovery_tests;
 mod type_clipboard;
+#[cfg(target_os = "linux")]
+mod wayland_clipboard;
 #[cfg(any(target_os = "windows", test))]
 mod windows_dib;
 
@@ -719,6 +721,9 @@ fn clipboard_answer(cb: &mut arboard::Clipboard, request: Request) -> Answer {
             Answer::Image(read)
         }
         Request::Text => Answer::Text(clipboard_text(cb.get_text())),
+        // Keep arboard's existing menu probes. Only the wl_data_device fallback can cheaply
+        // see simultaneous image and text offers without transferring a bitmap.
+        Request::OffersImage => Answer::OffersImage(Ok(false)),
     }
 }
 
@@ -744,19 +749,43 @@ fn clipboard_reads_finish() -> std::time::Duration {
 #[cfg(all(unix, not(target_os = "macos")))]
 const CLIPBOARD_HANDOVER_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
 
-/// The reads' worker's `load`: it opens an arboard handle of its own at its first read, on the
-/// worker ([`clipboard_reads::opened_on_worker`]), records in `unopened` whether that failed, and
-/// sets `finish` once the handle is open.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn clipboard_reader(unopened: Arc<std::sync::atomic::AtomicBool>, finish: clipboard_reads::Finish) -> impl FnMut(Request) -> Answer + Send + 'static {
-    let open = move || {
-        let opened = arboard::Clipboard::new();
-        unopened.store(opened.is_err(), std::sync::atomic::Ordering::SeqCst);
-        let reader = opened.map_err(|error| error.to_string())?;
-        finish.set(clipboard_reads_finish());
-        Ok(reader)
+enum ReadBackend {
+    Arboard(arboard::Clipboard),
+    #[cfg(target_os = "linux")]
+    Wayland(Arc<craft_wayland::clipboard::WaylandClipboard>),
+}
+
+/// Open on the existing bounded clipboard worker. A Flatpak's native Wayland window can use its
+/// own connection even if arboard finds neither data-control nor X11 (#5031).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn clipboard_reader(
+    unopened: Arc<std::sync::atomic::AtomicBool>,
+    finish: clipboard_reads::Finish,
+    #[cfg(target_os = "linux")] wayland: Option<Arc<craft_wayland::clipboard::WaylandClipboard>>,
+) -> impl FnMut(Request) -> Answer + Send + 'static {
+    let open = move || match arboard::Clipboard::new() {
+        Ok(reader) => {
+            unopened.store(false, std::sync::atomic::Ordering::SeqCst);
+            finish.set(clipboard_reads_finish());
+            Ok(ReadBackend::Arboard(reader))
+        }
+        Err(why) => {
+            #[cfg(target_os = "linux")]
+            if let Some(wayland) = wayland.as_ref().filter(|client| client.is_running()) {
+                unopened.store(false, std::sync::atomic::Ordering::SeqCst);
+                finish.set(std::time::Duration::ZERO);
+                return Ok(ReadBackend::Wayland(wayland.clone()));
+            }
+            unopened.store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(why.to_string())
+        }
     };
-    let read = |reader: &mut arboard::Clipboard, request| clipboard_answer(reader, request);
+    let read = |reader: &mut ReadBackend, request| match reader {
+        ReadBackend::Arboard(clipboard) => clipboard_answer(clipboard, request),
+        #[cfg(target_os = "linux")]
+        ReadBackend::Wayland(clipboard) => wayland_clipboard::answer(clipboard, request),
+    };
     let mut load = clipboard_reads::opened_on_worker(open, read, Answer::failed);
     move |request| match crate::crash_guard::guard("Paste", || Ok(load(request))) {
         Ok(answer) => answer,
@@ -791,6 +820,8 @@ struct OsClipboard {
     unopened: Arc<std::sync::atomic::AtomicBool>,
     /// Writes, and on Windows and macOS reads.
     cb: Option<arboard::Clipboard>,
+    #[cfg(target_os = "linux")]
+    wayland: Option<Arc<craft_wayland::clipboard::WaylandClipboard>>,
 }
 
 impl OsClipboard {
@@ -799,6 +830,21 @@ impl OsClipboard {
         match &mut self.cb {
             Some(cb) => Ok(cb),
             slot => Ok(slot.insert(arboard::Clipboard::new()?)),
+        }
+    }
+
+    fn write_image(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
+        match self.writer() {
+            Ok(clipboard) => clipboard
+                .set_image(arboard::ImageData { width: w as usize, height: h as usize, bytes: std::borrow::Cow::Borrowed(rgba) })
+                .map_err(|why| why.to_string()),
+            Err(why) => {
+                #[cfg(target_os = "linux")]
+                if let Some(clipboard) = self.wayland.as_ref().filter(|client| client.is_running()) {
+                    return wayland_clipboard::copy_image(clipboard, w, h, rgba);
+                }
+                Err(why.to_string())
+            }
         }
     }
 
@@ -843,11 +889,18 @@ impl OsClipboard {
                 self.forget_unanswered();
             }
             if self.reads.is_none() {
+                #[cfg(target_os = "linux")]
+                {
+                    let wayland = self.wayland.clone();
+                    self.start_reads(move |unopened, finish| clipboard_reader(unopened, finish, wayland));
+                }
+                #[cfg(not(target_os = "linux"))]
                 self.start_reads(clipboard_reader);
             }
             let Some(reads) = self.reads.as_mut() else { return Answer::failed(request, "the clipboard's reader didn't start".into()) };
             let answer = clipboard_reads::read_on(reads, request, clipboard_reads::wait_for(request));
-            if matches!(&answer, Answer::Files(Err(why)) | Answer::Image(Err(why)) | Answer::Text(Err(why)) if why == clipboard_reads::GONE) {
+            if matches!(&answer, Answer::Files(Err(why)) | Answer::Image(Err(why)) | Answer::Text(Err(why)) | Answer::OffersImage(Err(why)) if why == clipboard_reads::GONE)
+            {
                 // A reader that stopped is started again on the next read.
                 self.reads = None;
             }
@@ -1134,13 +1187,23 @@ fn import_native(name: &str, bytes: &[u8], opts: &photocraft_io::ImportOptions) 
 
 /// Every native service. `wake` requests a repaint from any thread; the file panels answer through it.
 /// `settings` is the opened [`settings_store`].
-pub fn native(
+pub fn native<D>(
     automation: Option<photocraft_automation::AuthorizedWorkspace>,
     wake: craft::dialogs::Wake,
     settings: (craft::settings::SettingsStore<photocraft_engine::prefs::SavedPrefs>, craft::settings::LoadReport),
-) -> Services {
+    window: Option<Arc<D>>,
+) -> Services
+where
+    D: eframe::wgpu::rwh::HasDisplayHandle + Send + Sync + 'static,
+{
     let (files, file_panels) = craft::dialogs::service::FileService::new(wake);
-    let clip: Rc<RefCell<OsClipboard>> = Rc::default();
+    #[cfg(not(target_os = "linux"))]
+    let _ = window;
+    let clip = Rc::new(RefCell::new(OsClipboard {
+        #[cfg(target_os = "linux")]
+        wayland: wayland_clipboard::attach(window),
+        ..OsClipboard::default()
+    }));
     let clip_unreadable: Rc<Cell<bool>> = Rc::default();
     let automation = self::automation(automation);
     Services {
@@ -1178,8 +1241,7 @@ pub fn native(
             let clip = clip.clone();
             guarded_clipboard_set(move |w: u32, h: u32, px: &[u8]| {
                 let mut os = clip.try_borrow_mut().map_err(|_| "clipboard is busy".to_string())?;
-                let cb = os.writer().map_err(|e| e.to_string())?;
-                cb.set_image(arboard::ImageData { width: w as usize, height: h as usize, bytes: std::borrow::Cow::Borrowed(px) }).map_err(|e| e.to_string())?;
+                os.write_image(w, h, px)?;
                 // A read of what the clipboard held before has no bearing on this copy.
                 #[cfg(all(unix, not(target_os = "macos")))]
                 os.forget_unanswered();
@@ -1192,9 +1254,6 @@ pub fn native(
             let unreadable = clip_unreadable.clone();
             guarded_clipboard_get(move || {
                 let mut os = clip.try_borrow_mut().map_err(|_| "clipboard is busy".to_string())?;
-                // arboard opens only when some backend works. In a Flatpak on Wayland none
-                // does (#5031): the sandbox hides the data-control protocol from it, and
-                // `--socket=fallback-x11` gives no X server while a compositor runs.
                 #[cfg(not(all(unix, not(target_os = "macos"))))]
                 if os.cb.is_none() {
                     let opened = os.writer().map(|_| ());
@@ -1251,6 +1310,9 @@ pub fn native(
             Box::new(move || {
                 (|| {
                     let mut os = clip.try_borrow_mut().ok()?;
+                    if cfg!(target_os = "linux") && os.read(Request::OffersImage).offers_image().unwrap_or(false) {
+                        return Some(true);
+                    }
                     #[cfg(target_os = "linux")]
                     let file_list = x11_clipboard_has_uri_list();
                     #[cfg(not(target_os = "linux"))]
